@@ -29,6 +29,26 @@ whose refresh token is dead gets quarantined instead of activated. When the
 active account's own usage becomes unreadable for ``unhealthy_ticks``
 consecutive ticks, the engine fails over to any healthy candidate.
 
+Standby accounts (``AccountPolicy.standby``) are a reserve under every
+strategy. Every ranking puts them after the regular accounts that clear the
+same gates, and an escape takes a regular account under its lines before a
+standby one; the opportunistic moves (consume-first, handback) never land on
+one. While a standby account is active and below its lines, the ``handback``
+trigger moves to a regular account as soon as one has the hysteresis margin of
+room under every one of its lines, after the cooldown; under
+``priority-consume-first`` the standby accounts are simply the tier below
+every other, and that strategy's own return does the same.
+
+A switch made by hand holds. The engine records where it last landed
+(``lastSwitchTo``); an active account that differs from it was chosen by a
+person (``cswap switch``, the TUI, the menu bar, or a fresh login), and no
+opportunistic move (consume-first, priority, handback) leaves it until it
+reaches its switch line or its limit. That moment ends the hold for good
+(``manualHoldReleased``), so a later reset does not re-arm it. Forced moves
+(over a line, at the limit, failover) are never held. Before the engine has
+made a switch of its own there is no landing to compare against, and nothing
+is held.
+
 Cooldown and quarantine persist in ``<backup_root>/autoswitch_state.json``
 (so cron-driven ``cswap auto --once`` ticks behave across processes), mutated
 read-modify-write under a dedicated file lock.
@@ -149,6 +169,11 @@ HORIZON_HEADROOM_RATIO = 2.0
 # the no-return bar's release asks the account we left to have gained at least
 # this much.
 SPENT_HEADROOM_PCT = 3.0
+
+
+# Triggers the cooldown gates: every move made while the active account can
+# still work. at-limit and failover are escapes and bypass it.
+_COOLDOWN_TRIGGERS = ("proactive", "consume-first", "priority", "handback")
 
 
 def _all_above_margin_met(candidate_headroom: float, active_headroom: float) -> bool:
@@ -339,7 +364,8 @@ class PollEvent(AutoSwitchEvent):
 @dataclass(frozen=True)
 class SwitchEvent(AutoSwitchEvent):
     kind: ClassVar[str] = "switch"
-    trigger: str  # "proactive" | "at-limit" | "failover" | "consume-first" | "priority"
+    # "proactive" | "at-limit" | "failover" | "consume-first" | "priority" | "handback"
+    trigger: str
     from_ref: dict | None
     to_ref: dict | None
     warnings: list[str] = field(default_factory=list)
@@ -720,6 +746,9 @@ class AutoSwitchEngine:
         # warned) on the first tick where every relevant account has readable
         # usage — adaptive polling legitimately leaves gaps before that.
         self._model_check_done = not self._models
+        # Dry-run never writes the state file, so the end of a manual hold
+        # (``manualHoldReleased``) is kept here instead.
+        self._hold_released: str | None = None
 
     # -- state file ---------------------------------------------------------
 
@@ -1134,6 +1163,7 @@ class AutoSwitchEngine:
         # global rather than raising mid-tick.
         policies = self.switcher.account_policies()
         thresholds = self._resolve_thresholds(settings, policies=policies)
+        standby = frozenset(num for num, policy in policies.items() if policy.standby)
         # Cadence follows the same snapshot, and does so BEFORE collection is
         # planned below — see `_refresh_poll_policy_inputs`.
         self._refresh_poll_policy_inputs(thresholds)
@@ -1199,7 +1229,21 @@ class AutoSwitchEngine:
                 else (100.0 - active_headroom) < thresholds[current]
             )
             if below:
-                if settings.strategy != "consume-first" and not priority_mode:
+                # Below its lines the only moves are opportunistic ones.
+                # consume-first moves to whichever account's weekly window
+                # resets soonest, to burn the most-perishable quota first;
+                # priority to a higher tier; handback off a standby account
+                # onto a regular one. Candidate selection decides whether a
+                # target actually qualifies.
+                if priority_mode:
+                    opportunistic = "priority"
+                elif current in standby:
+                    opportunistic = "handback"
+                elif settings.strategy == "consume-first":
+                    opportunistic = "consume-first"
+                else:
+                    opportunistic = None
+                if opportunistic is None:
                     self._emit(
                         NoSwitchEvent(
                             reason="below-threshold",
@@ -1213,12 +1257,29 @@ class AutoSwitchEngine:
                         )
                     )
                     return TickOutcome.NO_ACTION
-                # consume-first: below the threshold we still proactively move to
-                # whichever account's weekly window resets soonest, to burn the
-                # most-perishable quota first. Candidate selection decides whether
-                # a sooner-resetting account with room actually exists.
-                trigger = "priority" if priority_mode else "consume-first"
+                if self._manual_hold(state, current):
+                    self._emit(
+                        NoSwitchEvent(
+                            reason="manual-hold",
+                            detail=(
+                                "switched to by hand; held until it reaches its "
+                                "switch line ("
+                                + _below_line_detail(
+                                    active_binding,
+                                    active_headroom,
+                                    thresholds[current],
+                                )
+                                + ")"
+                            ),
+                        )
+                    )
+                    return TickOutcome.NO_ACTION
+                trigger = opportunistic
             else:
+                # The line ends a manual hold, and the forced move below
+                # proceeds as for any other account.
+                if self._manual_hold(state, current):
+                    self._set_hold_released(current)
                 # Exhaustion is physical: at-limit reads the raw headroom.
                 trigger = "at-limit" if active_headroom <= 0 else "proactive"
         else:
@@ -1269,7 +1330,7 @@ class AutoSwitchEngine:
                 return TickOutcome.NO_ACTION
             trigger = "failover"
 
-        if trigger in ("proactive", "consume-first", "priority") and self._in_cooldown(state):
+        if trigger in _COOLDOWN_TRIGGERS and self._in_cooldown(state):
             self._emit(NoSwitchEvent(reason="cooldown"))
             return TickOutcome.NO_ACTION
 
@@ -1283,6 +1344,11 @@ class AutoSwitchEngine:
         oauth_candidates = [
             n for n in candidates if self.switcher.account_kind_for(n) != "api_key"
         ]
+        if trigger in ("consume-first", "handback"):
+            # An opportunistic move never lands on a standby account: the
+            # active account is still under its lines, so a reserve is never
+            # the better place to be.
+            oauth_candidates = [n for n in oauth_candidates if n not in standby]
         # The no-return bar itself lives in `_rank` below: it is a statement
         # about the CHOICE, so it belongs where the choice is made rather than
         # in this census of what exists. See `_no_return_account` for the
@@ -1292,6 +1358,16 @@ class AutoSwitchEngine:
             if settings.include_api_key_accounts
             else []
         )
+        if trigger == "handback" and not oauth_candidates:
+            # A standby account below its lines with no regular account to
+            # hand back to: staying is correct, never a block.
+            self._emit(
+                NoSwitchEvent(
+                    reason="on-standby",
+                    detail="no regular account is available to take over",
+                )
+            )
+            return TickOutcome.NO_ACTION
         if (
             trigger in ("consume-first", "priority")
             and not oauth_candidates
@@ -1404,9 +1480,11 @@ class AutoSwitchEngine:
                 thresholds=kw["thresholds"],
                 usage=kw["usage"],
             )
-            ranked = self._rank_candidates(no_return=no_return, **kw)
+            ranked = self._rank_candidates(no_return=no_return, standby=standby, **kw)
             if no_return is not None and not ranked[0] and recovered:
-                unbarred = self._rank_candidates(no_return=None, **kw)
+                unbarred = self._rank_candidates(
+                    no_return=None, standby=standby, **kw
+                )
                 if unbarred[0]:
                     return unbarred
             return ranked
@@ -1425,11 +1503,12 @@ class AutoSwitchEngine:
             thresholds=thresholds,
         )
 
-        if (trigger == "consume-first" or priority_mode) and ordered:
+        if (trigger in ("consume-first", "handback") or priority_mode) and ordered:
             # Two-phase commit: the provisional pick may have ridden a
             # snapshot up to CANDIDATE_MAX_INTERVAL_S stale — consume-first
-            # decides below the threshold, where the collector only escalates
-            # inside the ESCALATION_MARGIN_PCT band (flat-traffic invariant).
+            # and handback decide below the threshold, where the collector
+            # only escalates inside the ESCALATION_MARGIN_PCT band
+            # (flat-traffic invariant).
             # A switch is imminent, so spend the fetches now and re-decide on
             # fresh data.
             # reserve() serves just-fetched accounts from the store, so this
@@ -1462,7 +1541,7 @@ class AutoSwitchEngine:
         )
         if (
             not ordered and api_key_candidates
-            and trigger not in ("consume-first", "priority")
+            and trigger not in ("consume-first", "priority", "handback")
             and not priority_active_ready
         ):
             # Last resort when we must move: metered API-key accounts
@@ -1483,6 +1562,20 @@ class AutoSwitchEngine:
                     detail="no candidate is below every switch line with readable usage; waiting for recovery",
                 ))
                 return TickOutcome.BLOCKED
+            if trigger == "handback":
+                # Still under its own lines, so staying on the standby account
+                # is correct until a regular one has room.
+                self._emit(
+                    NoSwitchEvent(
+                        reason="on-standby",
+                        detail=(
+                            "no regular account has the hysteresis margin of "
+                            "room under its switch lines, or usage is "
+                            "unreadable this tick"
+                        ),
+                    )
+                )
+                return TickOutcome.NO_ACTION
             if not any_known:
                 # No candidate readable this tick — true for every strategy,
                 # and must not be dressed up as a consume-first hold.
@@ -1579,7 +1672,9 @@ class AutoSwitchEngine:
         systemic = ""
         for num in ordered:
             email = self.switcher.account_email(num)
-            if trigger == "consume-first" or (priority_mode and num in oauth_candidates):
+            if trigger in ("consume-first", "handback") or (
+                priority_mode and num in oauth_candidates
+            ):
                 # The phase-2 refetch is best-effort: the collector refuses
                 # accounts in failure backoff or claimed by a concurrent
                 # poller, which then serve their stored entries. Consume-first
@@ -2085,10 +2180,13 @@ class AutoSwitchEngine:
         equal keys, so changing usage alone cannot cause ping-pong. Unlike the
         existing strategies, even at-limit/failover never selects an account
         at its switch line. Priorities do not bypass eligibility checks.
+        Standby accounts rank below every tier, so the move back to a higher
+        tier is also the hand back from a standby account.
         """
-        def key(num: str) -> tuple[int, float]:
+        def key(num: str) -> tuple[bool, int, float]:
+            policy = policies.get(num, AccountPolicy())
             reset = _seven_day_reset_ts(usage.get(num), now)
-            return (-policies.get(num, AccountPolicy()).priority,
+            return (policy.standby, -policy.priority,
                     reset if reset is not None else float("inf"))
 
         active_key = (
@@ -2126,6 +2224,7 @@ class AutoSwitchEngine:
         # for every account, so a caller without per-account context behaves
         # exactly as this function did before per-account thresholds existed.
         thresholds: Mapping[str, float] | None = None,
+        standby: frozenset[str] = frozenset(),
     ) -> tuple[list[str], bool, float | None]:
         """Filter and rank OAuth candidates for this tick's trigger.
 
@@ -2133,6 +2232,12 @@ class AutoSwitchEngine:
         no state writes — so the consume-first two-phase commit can run it
         twice per tick: on the stored snapshot to decide provisionally, then
         on the escalated refetch to re-verify before switching.
+
+        ``standby`` names the standby accounts. Each one ranks after every
+        regular candidate that clears the same gates; an escape (or the
+        all-above regime) takes a regular account under its lines before a
+        standby one under its lines, and both before anything over them. The
+        caller keeps standby accounts out of the opportunistic triggers.
         """
         if thresholds is None:
             thresholds = ThresholdMap({}, settings.threshold)
@@ -2253,7 +2358,7 @@ class AutoSwitchEngine:
                 if consume_first or weekly_first
                 else None
             )
-            if trigger in ("proactive", "consume-first"):
+            if trigger in ("proactive", "consume-first", "handback"):
                 # Landing must be healthy: an account at/over any of its own
                 # lines would re-trigger on the very next tick. At-limit and
                 # failover are escapes that skip this whole block — any account
@@ -2271,6 +2376,16 @@ class AutoSwitchEngine:
                     # while the key sorted on room, two different axes, and
                     # left consume-first users with no anti-flap guard at all.)
                     if not _all_above_margin_met(h, active_headroom or 0.0):
+                        continue
+                elif trigger == "handback":
+                    # Leaving a standby account is opportunistic too, so the
+                    # target needs consume-first's room bar: the hysteresis
+                    # margin under every one of its lines. A regular account
+                    # a few points short of its line would be left again
+                    # within the cooldown this move starts. No comparison
+                    # with the active: any regular account with room beats a
+                    # standby one.
+                    if room < settings.hysteresis_pct:
                         continue
                 elif consume_first:
                     # Purely proactive on reset ordering: below the threshold,
@@ -2311,7 +2426,9 @@ class AutoSwitchEngine:
                 # (no lines passed), since its rollover is what gives the
                 # account room again.
                 key: tuple = most_room(num, h)
-            elif consume_first or (weekly_first and trigger == "proactive"):
+            elif consume_first or (
+                weekly_first and trigger in ("proactive", "handback")
+            ):
                 # Soonest weekly reset first (unknown resets sort last), most
                 # policy headroom breaks ties, then sequence order. weekly-first
                 # keeps `best`'s headroom order for the at-limit and failover
@@ -2343,6 +2460,14 @@ class AutoSwitchEngine:
                     # over 44%. Most raw headroom instead, as when nothing is
                     # under its lines (all_above, above), under-line first.
                     key = (1, over, *most_room(num, h))
+            if standby:
+                # Under its lines before regular: a regular account under its
+                # lines first, then a standby one under its lines, then the
+                # rest. Proactive and opportunistic landings have dropped
+                # every account over its lines already, and in the all-above
+                # regime all of them are over, so there only standby decides.
+                # With no standby account the keys stay exactly as they are.
+                key = (over, num in standby, *key)
             qualifying.append((key, num))
         # Ascending by the strategy's key; list order (sequence order) breaks ties.
         qualifying.sort(key=lambda t: t[0])
@@ -2541,7 +2666,7 @@ class AutoSwitchEngine:
         # state lock.
         with self._state_lock():
             state = self._read_state()
-            if trigger in ("proactive", "consume-first", "priority") and self._in_cooldown(state):
+            if trigger in _COOLDOWN_TRIGGERS and self._in_cooldown(state):
                 self._emit(NoSwitchEvent(reason="cooldown"))
                 return TickOutcome.NO_ACTION
 
@@ -2576,6 +2701,10 @@ class AutoSwitchEngine:
             # nulls then runs the wrong legs. Record it directly so the
             # reader never has to guess.
             state["leftTrigger"] = trigger
+            # The engine's own landing is never held, so the end of an earlier
+            # manual hold has nothing left to record.
+            state.pop("manualHoldReleased", None)
+            self._hold_released = None
             atomic_write_json(self.state_path, state)
 
         self._emit(
@@ -2621,6 +2750,46 @@ class AutoSwitchEngine:
             line,
             settings.weekly_threshold,
         )
+
+    def _manual_hold(self, state: dict, current: str) -> bool:
+        """Was the active account chosen by hand, and is it still held?
+
+        The engine records its own landing as ``lastSwitchTo``; manual
+        switches do not touch the state file, so an active account that
+        differs from it was chosen by a person. Without a recorded landing
+        there is nothing to compare against, and nothing is held.
+
+        The hold ends for good when the account reaches its line
+        (``manualHoldReleased``, written by the tick). A marker naming
+        another account is cleared here: the person has moved on, and a later
+        hand switch back to that account holds again.
+        """
+        released = (
+            self._hold_released if self.dry_run
+            else state.get("manualHoldReleased")
+        )
+        if released is not None and str(released) != str(current):
+            self._set_hold_released(None)
+            released = None
+        landed_on = state.get("lastSwitchTo")
+        if landed_on is None or str(landed_on) == str(current):
+            return False
+        return released is None
+
+    def _set_hold_released(self, number: str | None) -> None:
+        """Record (or clear) the account whose manual hold has ended. Kept in
+        memory under dry-run, which never writes the state file."""
+        if self.dry_run:
+            self._hold_released = number
+            return
+
+        def write(state: dict) -> None:
+            if number is None:
+                state.pop("manualHoldReleased", None)
+            else:
+                state["manualHoldReleased"] = number
+
+        self._mutate_state(write)
 
     def _in_cooldown(self, state: dict) -> bool:
         last = state.get("lastSwitchAt")

@@ -2144,7 +2144,9 @@ class ClaudeAccountSwitcher:
     #: rewrites from the new credential. ``add_account`` and
     #: ``add_account_from_token`` rebuild a ``--slot`` record wholesale and
     #: carry exactly these across; a new per-account setting belongs here.
-    USER_ACCOUNT_SETTINGS: tuple[str, ...] = ("alias", "disabled", "threshold", "priority")
+    USER_ACCOUNT_SETTINGS: tuple[str, ...] = (
+        "alias", "disabled", "threshold", "priority", "standby",
+    )
 
     @classmethod
     def _carried_settings(cls, record: dict | None) -> dict:
@@ -2152,8 +2154,9 @@ class ClaudeAccountSwitcher:
 
         Absent keys stay absent: every writer (``set_alias``,
         ``set_account_disabled``, ``set_account_threshold``,
-        ``set_account_priority``) pops a cleared setting rather than storing a
-        default, and a copy must not reintroduce one.
+        ``set_account_priority``, ``set_account_standby``) pops a cleared
+        setting rather than storing a default, and a copy must not
+        reintroduce one.
         """
         if not record:
             return {}
@@ -2204,7 +2207,10 @@ class ClaudeAccountSwitcher:
             priority = normalize_account_priority(record.get("priority", 0))
         except ValueError:
             priority = 0
-        return AccountPolicy(threshold=threshold, priority=priority)
+        # Only a literal ``true`` marks a standby account: a hand-edited value
+        # of another type reads as a regular account.
+        standby = record.get("standby") is True
+        return AccountPolicy(threshold=threshold, priority=priority, standby=standby)
 
     def account_policies(self) -> dict[str, AccountPolicy]:
         """Every managed slot's auto-switch policy, from one sequence read.
@@ -2337,6 +2343,44 @@ class ClaudeAccountSwitcher:
             self._write_json(self.sequence_file, data)
         print(f"Account-{account_num} ({email}) priority: {normalized} "
               "(used by priority-consume-first).")
+
+    def set_account_standby(self, identifier: str, standby: bool) -> None:
+        """Mark an account as a standby (``standby=True``) or return it to the
+        regular accounts.
+
+        A standby account is a reserve: auto-switch lands on it only when no
+        regular account can take over, and moves back to a regular account
+        once one has room again. Unlike ``disabled`` it stays a target for
+        auto-switch, just the last one. Manual ``cswap switch`` is unaffected.
+        Clearing pops the key rather than writing ``false``, like every other
+        per-account setting.
+
+        Raises:
+            ConfigError: No accounts are managed yet, or the email is ambiguous.
+            AccountNotFoundError: The identifier matches no managed account.
+        """
+        account_num, email, data, record = self._resolve_for_policy_write(identifier)
+        if (record.get("standby") is True) == standby:
+            state = "already a standby account" if standby else "not a standby account"
+            print(dimmed(f"Account-{account_num} ({email}) is {state}."))
+            return
+        if standby:
+            record["standby"] = True
+        else:
+            record.pop("standby", None)
+        data["lastUpdated"] = get_timestamp()
+        self._write_json(self.sequence_file, data)
+        self._logger.info(
+            f"{'Set' if standby else 'Cleared'} standby for account "
+            f"{account_num}: {email}"
+        )
+        if standby:
+            print(f"{accent('Set')} Account-{account_num} ({email}) as a standby "
+                  "account: auto-switch uses it only when no regular account "
+                  "can take over.")
+        else:
+            print(f"{accent('Cleared')} standby for Account-{account_num} ({email}) "
+                  "— it is a regular account again.")
 
     def set_account_disabled(self, identifier: str, disabled: bool) -> None:
         """Hold an account out of rotation (``disabled=True``) or return it.
@@ -6354,6 +6398,8 @@ class ClaudeAccountSwitcher:
                 markers += f" {bold_accent('(active)')}"
             if self._disabled_from_data(seq_data, str(num)):
                 markers += f" {muted('(disabled)')}"
+            if self._policy_from_data(seq_data, str(num)).standby:
+                markers += f" {muted('(standby)')}"
             markers += _plan_marker(plans.get(str(num)), self._usage_store.clock())
             print(f"  {num}: {label}{tag}{markers}")
             login_expires_at = oauth.login_expires_at_epoch(creds)

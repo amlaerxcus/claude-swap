@@ -140,12 +140,18 @@ class AccountPolicy:
         on one shared account no longer means taxing the whole fleet with a
         global line set to the strictest member's.
 
+    ``standby``
+        A reserve account, under every strategy: auto-switch lands on it only
+        when no regular account can take over, and hands back to a regular
+        account once one has room again (see ``autoswitch``).
+
     Frozen because ``AccountSnapshot`` is frozen — a mutable member would
     silently break that guarantee for the whole row.
     """
 
     threshold: float | None = None
     priority: int = 0
+    standby: bool = False
 
 
 class Platform(Enum):

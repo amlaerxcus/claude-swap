@@ -109,6 +109,20 @@ class TestThresholdBadge:
         assert "60%" in row
 
 
+class TestStandbyBadge:
+    """A standby account says so on both paths."""
+
+    def test_the_card_and_the_mini_row_show_it(self):
+        acc = with_policy(make_account(3), standby=True)
+        assert "standby" in card(acc).splitlines()[0]
+        assert "standby" in mini(acc)
+
+    def test_a_regular_account_does_not(self):
+        acc = with_policy(make_account(3), threshold=60.0)
+        assert "standby" not in card(acc)
+        assert "standby" not in mini(acc)
+
+
 class TestUnpolicedAccountsRenderExactlyAsBefore:
     """The negative half, and the reason this file has goldens.
 
@@ -200,6 +214,25 @@ class TestNextBestRanksEachAccountOnItsOwnLine:
             )
             assert "5h  50% used (line 60%)" in self._row(plain, "user2@example.com")
             assert "(line" not in self._row(plain, "user3@example.com")
+
+    async def test_a_standby_account_is_listed_after_the_regular_ones(
+        self, tmp_path, fake_engine
+    ):
+        # Account 3 has the most room, but it is a standby account.
+        switcher = self._fleet(tmp_path)
+        switcher._accounts[2] = with_policy(
+            make_account(3, entry=make_entry(0.0, 0.0)), standby=True
+        )
+        app = make_app(switcher)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            from textual.widgets import Static
+
+            plain = app.screen.query_one("#candidates", Static).render().plain
+            assert plain.index("user2@example.com") < plain.index(
+                "user3@example.com"
+            )
 
     async def test_a_session_adjust_moves_only_the_global_line(
         self, tmp_path, fake_engine

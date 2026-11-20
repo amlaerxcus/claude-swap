@@ -97,6 +97,13 @@ class TestPolicyFromData(PolicyStoreBase):
         data = s._get_sequence_data() or {}
         assert s._policy_from_data(data, "1") == AccountPolicy(threshold=85.0)
 
+    @pytest.mark.parametrize("value", [True, "true", 1, None, False])
+    def test_only_a_literal_true_reads_as_standby(self, temp_home: Path, value):
+        policy = ClaudeAccountSwitcher._policy_from_data(
+            {"accounts": {"1": {"standby": value}}}, "1"
+        )
+        assert policy.standby is (value is True)
+
     def test_is_a_staticmethod_like_disabled_from_data(self):
         """Mirrors `_disabled_from_data`: no instance state, so it is safe to
         call inside a single-read loop without re-entering the store."""
@@ -452,9 +459,10 @@ class TestPolicySurvivesSlotReadd(PolicyStoreBase):
         s.set_account_disabled(num, True)
         s.set_account_threshold(num, 85.0)
         s.set_account_priority(num, 2)
+        s.set_account_standby(num, True)
 
     def test_every_setter_written_key_is_carried(self, temp_home: Path):
-        """Whatever the four setters put on a record is exactly what a rebuild
+        """Whatever the setters put on a record is exactly what a rebuild
         keeps, so a new per-account setting cannot be added to one side only."""
         s = self._fleet(temp_home, count=1)
         before = dict(self._record(s, "1"))
@@ -474,8 +482,9 @@ class TestPolicySurvivesSlotReadd(PolicyStoreBase):
         record = self._record(s, "2")
         assert record["threshold"] == pytest.approx(85.0)
         assert record["priority"] == 2
+        assert record["standby"] is True
         assert record["alias"] == "work" and record["disabled"] is True
-        assert s.account_policies()["2"] == AccountPolicy(threshold=85.0, priority=2)
+        assert s.account_policies()["2"] == AccountPolicy(threshold=85.0, priority=2, standby=True)
 
     def test_slot_migration_keeps_threshold_and_priority(self, temp_home: Path):
         s = self._fleet(temp_home, count=2)
@@ -485,7 +494,7 @@ class TestPolicySurvivesSlotReadd(PolicyStoreBase):
         s.add_account(slot=5)
 
         assert "2" not in (s._get_sequence_data() or {})["accounts"]
-        assert s.account_policies()["5"] == AccountPolicy(threshold=85.0, priority=2)
+        assert s.account_policies()["5"] == AccountPolicy(threshold=85.0, priority=2, standby=True)
         assert self._record(s, "5")["alias"] == "work"
 
     def test_explicit_alias_still_wins_over_the_carried_one(self, temp_home: Path):
@@ -520,7 +529,7 @@ class TestPolicySurvivesSlotReadd(PolicyStoreBase):
 
         s.add_account_from_token("token-v2", slot=3)
 
-        assert s.account_policies()["3"] == AccountPolicy(threshold=85.0, priority=2)
+        assert s.account_policies()["3"] == AccountPolicy(threshold=85.0, priority=2, standby=True)
         record = self._record(s, "3")
         assert record["alias"] == "work" and record["disabled"] is True
 
@@ -533,7 +542,7 @@ class TestPolicySurvivesSlotReadd(PolicyStoreBase):
         s.add_account_from_token("token-v1", email, slot=6)
 
         assert "3" not in (s._get_sequence_data() or {})["accounts"]
-        assert s.account_policies()["6"] == AccountPolicy(threshold=85.0, priority=2)
+        assert s.account_policies()["6"] == AccountPolicy(threshold=85.0, priority=2, standby=True)
 
     def test_token_displacement_does_not_inherit_policy(self, temp_home: Path):
         s = self._setup(temp_home)
@@ -610,3 +619,13 @@ class TestTheJsonListPayloadCarriesPolicy(PolicyStoreBase):
         payload = self._payload(self._fleet(temp_home))
         for row in payload["accounts"]:
             assert "threshold" not in row
+            assert "standby" not in row
+
+    def test_a_standby_account_carries_the_flag_and_only_it(self, temp_home: Path):
+        s = self._fleet(temp_home)
+        s.set_account_standby("3", True)
+        payload = self._payload(s)
+        assert self._row(payload, 3)["standby"] is True
+        assert "standby" not in self._row(payload, 1)
+        s.set_account_standby("3", False)
+        assert "standby" not in self._row(self._payload(s), 3)

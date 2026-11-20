@@ -234,3 +234,62 @@ class TestValidationAtTheWriteBoundary(PolicyCliBase):
         self._fleet(temp_home)
         self._threshold(["2", good])
         assert self._record(ClaudeAccountSwitcher(), "2")["threshold"] == float(good)
+
+
+class TestStandbyCli(PolicyCliBase):
+    """`cswap standby` marks, clears and lists standby accounts."""
+
+    def test_set_list_and_unset(self, temp_home: Path, capsys):
+        s = self._fleet(temp_home)
+        self._main(["standby", "account-3@example.test"])
+        assert self._record(s, "3")["standby"] is True
+        assert s.account_policies()["3"].standby
+
+        capsys.readouterr()
+        self._main(["standby"])
+        out = capsys.readouterr().out
+        assert "Account-3" in out and "account-3@example.test" in out
+        assert "Account-1" not in out
+
+        self._main(["standby", "3", "--unset"])
+        assert "standby" not in self._record(s, "3")
+        self._main(["standby"])
+        assert "None set" in capsys.readouterr().out
+
+    def test_an_alias_resolves(self, temp_home: Path):
+        s = self._fleet(temp_home)
+        self._alias(s, "2", "shared")
+        self._main(["standby", "shared"])
+        assert s.account_policies()["2"].standby
+
+    def test_repeating_a_setting_writes_nothing(self, temp_home: Path, capsys):
+        s = self._fleet(temp_home)
+        self._main(["standby", "2"])
+        before = self._bytes(s)
+        self._main(["standby", "2"])
+        assert self._bytes(s) == before
+        self._main(["standby", "1", "--unset"])
+        assert self._bytes(s) == before
+
+    def test_an_unknown_account_exits_nonzero_and_writes_nothing(self, temp_home: Path):
+        s = self._fleet(temp_home)
+        before = self._bytes(s)
+        with pytest.raises(SystemExit) as exc:
+            self._main(["standby", "missing@example.test"])
+        assert exc.value.code != 0
+        assert self._bytes(s) == before
+
+    def test_unset_needs_an_account(self, temp_home: Path):
+        self._fleet(temp_home)
+        with pytest.raises(SystemExit) as exc:
+            self._main(["standby", "--unset"])
+        assert exc.value.code != 0
+
+    def test_list_marks_the_standby_account(self, temp_home: Path, capsys):
+        s = self._fleet(temp_home)
+        s.set_account_standby("2", True)
+        capsys.readouterr()
+        s.list_accounts(fetch=set())
+        lines = capsys.readouterr().out.splitlines()
+        assert "(standby)" in next(line for line in lines if "account-2@" in line)
+        assert "(standby)" not in next(line for line in lines if "account-1@" in line)

@@ -779,6 +779,56 @@ def _priority_command(argv: list[str]) -> None:
         sys.exit(130)
 
 
+def _standby_command(argv: list[str]) -> None:
+    """Mark, clear, or list standby accounts."""
+    parser = argparse.ArgumentParser(
+        prog="cswap standby",
+        description=(
+            "Mark an account as a standby account. Auto-switch lands on a "
+            "standby account only when no regular account can take over, and "
+            "moves back to a regular account once one has room again."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  cswap standby 3                     # use account 3 only as a last resort
+  cswap standby 3 --unset             # make it a regular account again
+  cswap standby                       # list the standby accounts
+        """,
+    )
+    parser.add_argument("account", nargs="?", metavar="NUM|EMAIL|ALIAS")
+    parser.add_argument(
+        "--unset", action="store_true", help="Make the account a regular one again"
+    )
+    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
+    args = parser.parse_args(argv)
+    if args.unset and args.account is None:
+        parser.error("NUM|EMAIL|ALIAS is required with --unset")
+    try:
+        switcher = ClaudeAccountSwitcher(debug=args.debug)
+        _guard_root(switcher)
+        if args.account is None:
+            standby = [
+                num for num, policy in switcher.account_policies().items()
+                if policy.standby
+            ]
+            print(bolded(
+                "Standby accounts (used only when no regular account can take over):"
+            ))
+            if not standby:
+                print(dimmed("  None set"))
+            for num in standby:
+                print(f"  Account-{num}  {switcher.account_email(num)}")
+            return
+        switcher.set_account_standby(args.account, not args.unset)
+    except ClaudeSwitchError as e:
+        error(f"Error: {e}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print(f"\n{dimmed('Operation cancelled')}")
+        sys.exit(130)
+
+
 def _auto_command(argv: list[str]) -> None:
     """Handle `cswap auto [--once] [--json] [...]`.
 
@@ -1478,6 +1528,9 @@ def main() -> None:
     if argv and argv[0] == "priority":
         _priority_command(argv[1:])
         return
+    if argv and argv[0] == "standby":
+        _standby_command(argv[1:])
+        return
     if argv and argv[0] == "swap":
         _swap_command(argv[1:])
         return
@@ -1517,6 +1570,9 @@ Commands:
   %(prog)s threshold                  list the global default and overrides
   %(prog)s priority <num|email> <tier>  set priority (higher first; default 0)
   %(prog)s priority                   list account priorities
+  %(prog)s standby <num|email>        use an account only when no other can
+  %(prog)s standby <num|email> --unset  make it a regular account again
+  %(prog)s standby                    list standby accounts
   %(prog)s run <num|email> [-- ...]   run as an account, this terminal only
   %(prog)s run                        run the current dir's mapped account
   %(prog)s map <num|email> [path]     map a directory to an account

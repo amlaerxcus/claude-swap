@@ -307,7 +307,8 @@ class AutoScreen(Screen):
         self, snap: AccountsSnapshot, active_number: str | None
     ) -> Text:
         """Switch targets ranked by headroom against their own switch lines
-        (best first) — the engine's own ordering."""
+        (best first), standby accounts after the regular ones — the engine's
+        own ordering."""
         # Same window set AND the same lines as the engine: autoswitch.model,
         # each account's own line (its policy threshold, else the session
         # threshold — `_settings` is what `_set_threshold` replaces), the
@@ -323,7 +324,8 @@ class AutoScreen(Screen):
             acc for acc in snap.accounts
             if acc.number != active_number and acc.switchable
         ]
-        ranked: list[tuple[float, str]] = []  # (sort key: -policy headroom, number)
+        # (sort key: standby last, -policy headroom; then number)
+        ranked: list[tuple[bool, float, str]] = []
         lines: dict[str, tuple[AccountSnapshot, Text, Text]] = {}  # (acc, name, the rest)
         for acc in candidates:
             line = (
@@ -342,10 +344,10 @@ class AutoScreen(Screen):
                 entry.append(
                     f"  {data.sentinel_label(acc.usage.sentinel)}", style=palette.muted
                 )
-                ranked.append((998.0, acc.number))
+                ranked.append((acc.policy.standby, 998.0, acc.number))
             elif binding is None:
                 entry.append("  usage unknown", style=palette.muted)
-                ranked.append((999.0, acc.number))
+                ranked.append((acc.policy.standby, 999.0, acc.number))
             else:
                 # The raw pct of the window that binds, and — only once the
                 # lines differ, globally or for this account — the line it is
@@ -358,7 +360,7 @@ class AutoScreen(Screen):
                     entry.append(
                         f" (line {pct_label(binding.line)}%)", style=palette.muted
                     )
-                ranked.append((-binding.line_headroom, acc.number))
+                ranked.append((acc.policy.standby, -binding.line_headroom, acc.number))
             lines[acc.number] = (acc, head, entry)
 
         text = Text()
@@ -366,7 +368,7 @@ class AutoScreen(Screen):
         if not ranked:
             text.append("\n  no other switchable accounts", style=palette.muted)
             return text
-        order = [lines[number] for _pct, number in sorted(ranked)]
+        order = [lines[number] for *_key, number in sorted(ranked)]
         # The box has no width before its first layout; its CSS padding is 2 a side.
         budget = self.query_one("#candidates", Static).size.width or self.app.size.width - 4
         for row in fit_login(
