@@ -47,7 +47,7 @@ One threshold compared against the busiest window forces the same number on wind
 
 When you switch accounts yourself (`cswap switch`, the TUI, the menu bar, or a fresh login), auto-switch keeps you on that account until it reaches its switch line or its limit. Until then no opportunistic move leaves it: not `consume-first`'s move to a sooner reset, not `priority-consume-first`'s move back to a higher tier, and not the handback off a standby account. Once the account reaches its line the hold ends for good, and auto-switch carries on as usual, also after that account's window has reset. Moves it has to make (the account at or over its line, at its limit, or its usage unreadable) are never held. `cswap auto` reports a held tick as `manual-hold`.
 
-Auto-switch recognises a manual switch by comparing the active account with the one it last switched to itself, so it needs to have made one switch of its own first. `best` and `weekly-first` make no opportunistic moves between regular accounts, so for them only a standby account is affected.
+Auto-switch recognises a manual switch as a change of the active account it did not make: every check records the account it saw, so a switch made while `cswap auto` was not running counts too. The account active at its very first check, with nothing recorded yet, is not held. `best` and `weekly-first` make no opportunistic moves between regular accounts, so for them only a standby account is affected.
 
 ## Holding an account out of rotation
 

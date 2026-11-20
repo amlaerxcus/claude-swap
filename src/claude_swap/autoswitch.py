@@ -39,15 +39,18 @@ room under every one of its lines, after the cooldown; under
 ``priority-consume-first`` the standby accounts are simply the tier below
 every other, and that strategy's own return does the same.
 
-A switch made by hand holds. The engine records where it last landed
-(``lastSwitchTo``); an active account that differs from it was chosen by a
-person (``cswap switch``, the TUI, the menu bar, or a fresh login), and no
-opportunistic move (consume-first, priority, handback) leaves it until it
-reaches its switch line or its limit. That moment ends the hold for good
-(``manualHoldReleased``), so a later reset does not re-arm it. Forced moves
-(over a line, at the limit, failover) are never held. Before the engine has
-made a switch of its own there is no landing to compare against, and nothing
-is held.
+A switch made by hand holds. Every tick records the active account it saw
+(``lastSeenActive``), and the engine's own switch records its target there, so
+a change of the active account between two looks was made by someone else: a
+person (``cswap switch``, the TUI, the menu bar, or a fresh login), whether or
+not an engine was running at the time. That account is held
+(``manualHoldOn``): no opportunistic move (consume-first, priority, handback)
+leaves it until it reaches its switch line or its limit, which ends the hold
+for good, so a later reset does not re-arm it. Forced moves (over a line, at
+the limit, failover) are never held. A state file with no ``lastSeenActive``
+yet falls back to the engine's last landing (``lastSwitchTo``): an active
+account other than that one was chosen by hand. With neither recorded there is
+nothing to compare against, and the first account seen is not held.
 
 Cooldown and quarantine persist in ``<backup_root>/autoswitch_state.json``
 (so cron-driven ``cswap auto --once`` ticks behave across processes), mutated
@@ -746,9 +749,9 @@ class AutoSwitchEngine:
         # warned) on the first tick where every relevant account has readable
         # usage — adaptive polling legitimately leaves gaps before that.
         self._model_check_done = not self._models
-        # Dry-run never writes the state file, so the end of a manual hold
-        # (``manualHoldReleased``) is kept here instead.
-        self._hold_released: str | None = None
+        # Dry-run never writes the state file, so its view of the manual hold
+        # (``lastSeenActive``, ``manualHoldOn``) is kept here instead.
+        self._dry_hold: dict = {}
 
     # -- state file ---------------------------------------------------------
 
@@ -1157,6 +1160,11 @@ class AutoSwitchEngine:
             "email": "",
         }
 
+        # Before anything can return: every tick that sees a managed active
+        # account records it, which is how a hand switch is told apart from
+        # the engine's own.
+        held = self._observe_active(state, current)
+
         # One resolution per tick, threaded down as a parameter from here on.
         # Every gate below reads `thresholds[...]`; the map is total, so an
         # account absent from it (never sequenced, just removed) reads the
@@ -1257,7 +1265,7 @@ class AutoSwitchEngine:
                         )
                     )
                     return TickOutcome.NO_ACTION
-                if self._manual_hold(state, current):
+                if held:
                     self._emit(
                         NoSwitchEvent(
                             reason="manual-hold",
@@ -1278,8 +1286,8 @@ class AutoSwitchEngine:
             else:
                 # The line ends a manual hold, and the forced move below
                 # proceeds as for any other account.
-                if self._manual_hold(state, current):
-                    self._set_hold_released(current)
+                if held:
+                    self._end_hold(current)
                 # Exhaustion is physical: at-limit reads the raw headroom.
                 trigger = "at-limit" if active_headroom <= 0 else "proactive"
         else:
@@ -2701,10 +2709,9 @@ class AutoSwitchEngine:
             # nulls then runs the wrong legs. Record it directly so the
             # reader never has to guess.
             state["leftTrigger"] = trigger
-            # The engine's own landing is never held, so the end of an earlier
-            # manual hold has nothing left to record.
-            state.pop("manualHoldReleased", None)
-            self._hold_released = None
+            # The engine's own landing: seen by the engine, and never held.
+            state["lastSeenActive"] = number
+            state.pop("manualHoldOn", None)
             atomic_write_json(self.state_path, state)
 
         self._emit(
@@ -2751,45 +2758,72 @@ class AutoSwitchEngine:
             settings.weekly_threshold,
         )
 
-    def _manual_hold(self, state: dict, current: str) -> bool:
-        """Was the active account chosen by hand, and is it still held?
+    @staticmethod
+    def _hold_after(view: dict, current: str) -> str | None:
+        """The held account (``manualHoldOn``) once ``current`` has been seen.
 
-        The engine records its own landing as ``lastSwitchTo``; manual
-        switches do not touch the state file, so an active account that
-        differs from it was chosen by a person. Without a recorded landing
-        there is nothing to compare against, and nothing is held.
-
-        The hold ends for good when the account reaches its line
-        (``manualHoldReleased``, written by the tick). A marker naming
-        another account is cleared here: the person has moved on, and a later
-        hand switch back to that account holds again.
+        ``view`` holds the state file's ``lastSeenActive``, ``manualHoldOn``
+        and ``lastSwitchTo``. Unchanged while the active account is the one
+        seen last. A change was not the engine's (its switch records its
+        target as seen), so the new account is held. Without a
+        ``lastSeenActive`` the engine's last landing decides, and without that
+        either nothing is held.
         """
-        released = (
-            self._hold_released if self.dry_run
-            else state.get("manualHoldReleased")
-        )
-        if released is not None and str(released) != str(current):
-            self._set_hold_released(None)
-            released = None
-        landed_on = state.get("lastSwitchTo")
-        if landed_on is None or str(landed_on) == str(current):
-            return False
-        return released is None
+        seen = view.get("lastSeenActive")
+        if seen is not None:
+            if str(seen) == str(current):
+                hold = view.get("manualHoldOn")
+                return str(hold) if hold is not None else None
+            return current
+        landed = view.get("lastSwitchTo")
+        if landed is not None and str(landed) != str(current):
+            return current
+        return None
 
-    def _set_hold_released(self, number: str | None) -> None:
-        """Record (or clear) the account whose manual hold has ended. Kept in
-        memory under dry-run, which never writes the state file."""
+    def _observe_active(self, state: dict, current: str) -> bool:
+        """Record ``current`` as seen and return whether it is held by hand.
+
+        Written under the state lock with the active account re-read there:
+        an engine's switch holds the same lock from its decision to its
+        record, so a tick that read the active account just before another
+        process switched sees the difference and records nothing, rather
+        than mistaking that switch for a hand switch. Two engines observing
+        the same change write the same record. Dry-run keeps the record in
+        memory. Writes only when the record changes.
+        """
         if self.dry_run:
-            self._hold_released = number
+            view = {**state, **self._dry_hold}
+            hold = self._hold_after(view, current)
+            self._dry_hold = {"lastSeenActive": current, "manualHoldOn": hold}
+            return hold == current
+        seen = state.get("lastSeenActive")
+        if seen is not None and str(seen) == str(current):
+            return self._hold_after(state, current) == current
+        with self._state_lock():
+            fresh = self._read_state()
+            if self.switcher.current_account_number() != current:
+                return False
+            hold = self._hold_after(fresh, current)
+            fresh["schemaVersion"] = STATE_SCHEMA_VERSION
+            fresh["lastSeenActive"] = current
+            if hold is None:
+                fresh.pop("manualHoldOn", None)
+            else:
+                fresh["manualHoldOn"] = hold
+            atomic_write_json(self.state_path, fresh)
+        return hold == current
+
+    def _end_hold(self, current: str) -> None:
+        """The held account reached its line: the hold ends for good."""
+        if self.dry_run:
+            self._dry_hold["manualHoldOn"] = None
             return
 
-        def write(state: dict) -> None:
-            if number is None:
-                state.pop("manualHoldReleased", None)
-            else:
-                state["manualHoldReleased"] = number
+        def end(state: dict) -> None:
+            if str(state.get("manualHoldOn")) == str(current):
+                state.pop("manualHoldOn", None)
 
-        self._mutate_state(write)
+        self._mutate_state(end)
 
     def _in_cooldown(self, state: dict) -> bool:
         last = state.get("lastSwitchAt")

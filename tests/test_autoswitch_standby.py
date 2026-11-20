@@ -227,14 +227,14 @@ class TestManualHold:
         h.switcher.switch_to("4", json_output=True)       # by hand
         usage = _usage(h, {"1": 100, "2": 100, "3": 100, "4": 92}, RESETS)
         assert h.tick_with_usage(usage) is TickOutcome.BLOCKED
-        assert h.state()["manualHoldReleased"] == "4"
+        assert "manualHoldOn" not in h.state()
 
         usage["4"]["five_hour"]["pct"] = 5.0
         usage["3"]["five_hour"]["pct"] = 0.0
         assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
         assert h.active_number() == 3
         assert _switches(h)[-1].trigger == "handback"
-        assert "manualHoldReleased" not in h.state()
+        assert h.state()["lastSeenActive"] == "3"
 
     def test_consume_first_does_not_move_off_a_hand_choice_below_its_line(
         self, temp_home
@@ -284,8 +284,56 @@ class TestManualHold:
         assert _switches(h)[-1].trigger == "at-limit"
         assert h.active_number() == 2
 
-    def test_nothing_is_held_before_the_engine_has_switched(self, temp_home):
-        """No recorded landing: the active account counts as auto's own."""
+    def test_a_hand_switch_back_to_the_engines_last_landing_holds(self, temp_home):
+        """The engine landed on standby 4, the person moved to 2 and then back
+        to 4 by hand: 4 is the engine's last landing, and still a hand choice."""
+        h = _fleet(temp_home, strategy="weekly-first", cooldown_seconds=0)
+        _engine_lands_on(h, "4")
+        usage = _usage(h, {"1": 10, "2": 10, "3": 10, "4": 50}, RESETS)
+        h.switcher.switch_to("2", json_output=True)       # by hand
+        assert h.tick_with_usage(usage) is TickOutcome.NO_ACTION
+        h.switcher.switch_to("4", json_output=True)       # by hand, back
+
+        for _ in range(3):
+            h.clock.advance(600)
+            assert h.tick_with_usage(usage) is TickOutcome.NO_ACTION
+            assert _reasons(h)[-1] == "manual-hold"
+        assert h.active_number() == 4
+
+        usage["4"]["five_hour"]["pct"] = 90.0
+        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+        assert _switches(h)[-1].trigger == "proactive"
+        assert h.active_number() == 2
+
+    def test_a_hand_switch_while_no_engine_ran_holds(self, temp_home):
+        """A switch between two separate `--once` runs is still a change the
+        engine did not make."""
+        h = _fleet(temp_home, strategy="weekly-first", cooldown_seconds=0)
+        _engine_lands_on(h, "2")
+        usage = _usage(h, {"1": 10, "2": 10, "3": 10, "4": 50}, RESETS)
+        assert h.tick_with_usage(usage) is TickOutcome.NO_ACTION
+        h.switcher.switch_to("4", json_output=True)       # by hand
+        h.engine = h._make_engine()                        # the next process
+
+        assert h.tick_with_usage(usage) is TickOutcome.NO_ACTION
+        assert _reasons(h)[-1] == "manual-hold"
+
+    def test_the_engines_own_switch_is_never_held(self, temp_home):
+        """Its landing on the standby, seen by the same and by a fresh engine."""
+        h = _fleet(temp_home, strategy="weekly-first", cooldown_seconds=0)
+        _engine_lands_on(h, "4")
+        usage = _usage(h, {"1": 95, "2": 95, "3": 95, "4": 50}, RESETS)
+        assert h.tick_with_usage(usage) is TickOutcome.NO_ACTION
+        assert _reasons(h)[-1] == "on-standby"
+        h.engine = h._make_engine()
+
+        usage["2"]["five_hour"]["pct"] = 0.0
+        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+        assert _switches(h)[-1].trigger == "handback"
+
+    def test_nothing_is_held_on_the_first_tick_without_history(self, temp_home):
+        """No record of an earlier active account or of an engine landing:
+        the account active at the first look counts as auto's own."""
         h = _fleet(temp_home, strategy="weekly-first")
         h.make_live("account-4@example.test", 4)
         usage = _usage(h, {"1": 10, "2": 10, "3": 10, "4": 50}, RESETS)
@@ -293,6 +341,15 @@ class TestManualHold:
         assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
 
         assert _switches(h)[-1].trigger == "handback"
+
+    def test_after_the_first_tick_a_hand_switch_holds(self, temp_home):
+        h = _fleet(temp_home, strategy="weekly-first")
+        usage = _usage(h, {"1": 10, "2": 10, "3": 10, "4": 50}, RESETS)
+        assert h.tick_with_usage(usage) is TickOutcome.NO_ACTION
+        h.switcher.switch_to("4", json_output=True)       # by hand
+
+        assert h.tick_with_usage(usage) is TickOutcome.NO_ACTION
+        assert _reasons(h)[-1] == "manual-hold"
 
     def test_dry_run_keeps_the_end_of_the_hold_in_memory(self, temp_home):
         h = _fleet(temp_home, strategy="weekly-first", cooldown_seconds=0)
