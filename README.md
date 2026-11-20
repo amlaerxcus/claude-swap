@@ -116,11 +116,13 @@ The weekly ones exist because weekly quota left unused at its reset is lost.
 - `cswap disable <num|email>` holds an account out of rotation: auto-switch, bare `cswap switch`, and the `best` / `next-available` strategies skip it until `cswap enable` puts it back. It keeps its login and is still a valid explicit `cswap switch <num|email>` target.
 - `cswap threshold <num|email> <pct>` gives one account its own switch-away line (50–99.9) in place of the global one.
 - `cswap priority <num|email> <tier>` ranks accounts for `priority-consume-first`: higher tiers (0–1000, default 0) are used first. The other strategies ignore tiers.
+- `cswap standby <num|email>` keeps an account in reserve under every strategy: auto-switch lands on it only when no regular account can take over, and moves back to a regular account once one has room ([details](docs/auto-switch.md#standby-accounts)).
 
 **Good to know**
 
 - **Thresholds are switch-away lines, not hard caps.** With nothing under its line, or the active account at its limit, auto-switch still lands somewhere rather than stall. `priority-consume-first` is the exception: it never lands on an account at or over its line, so it holds and keeps polling.
 - A cooldown (default 5 min) and a hysteresis margin stop it flip-flopping between accounts near the threshold.
+- An account you switch to by hand stays until it reaches its switch line; only then does auto-switch move you on ([details](docs/auto-switch.md#a-switch-you-make-holds)).
 - `--weekly-threshold 97` gives the 7-day and per-model windows their own line, so the weekly budget can run higher than the 5-hour window. `--threshold`, and any per-account threshold, then governs the 5-hour window only.
 - `--model Fable` folds that model's weekly limit into the decision, for when you hit a per-model limit before the account-wide ones. Names are the per-model rows in `cswap list` (e.g. `Fable: 100%`), matched case-insensitively.
 - Accounts with no 5-hour window (Ultra) are judged on their 7-day and `--model` windows alone.

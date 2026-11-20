@@ -29,7 +29,25 @@ One threshold compared against the busiest window forces the same number on wind
 
 ## Account priority tiers
 
-`cswap priority <num|email> <tier>` ranks an account for the `priority-consume-first` strategy: higher tiers are used first, accounts without one are tier 0 (valid tiers are 0–1000), and within a tier the account whose weekly window resets soonest goes first. It moves back to a higher tier as soon as that account is usable again (after the cooldown), and it never lands on an account at or over its switch lines — when nothing qualifies, even at the limit, it holds and keeps polling instead of relaxing them. Tiers alone change nothing; `best`, `weekly-first`, `consume-first`, and manual switching ignore them. It uses neither the hysteresis margin nor the exhausted slow cadence described above: equal tiers and reset times keep the active account, and a blocked state keeps polling at the normal interval. `cswap priority` lists every account's tier and `--unset` clears one.
+`cswap priority <num|email> <tier>` ranks an account for the `priority-consume-first` strategy: higher tiers are used first, accounts without one are tier 0 (valid tiers are 0–1000), and within a tier the account whose weekly window resets soonest goes first. It moves back to a higher tier as soon as that account is usable again (after the cooldown, and not off an account you [switched to by hand](#a-switch-you-make-holds) until that one reaches its line), and it never lands on an account at or over its switch lines — when nothing qualifies, even at the limit, it holds and keeps polling instead of relaxing them. Tiers alone change nothing; `best`, `weekly-first`, `consume-first`, and manual switching ignore them. It uses neither the hysteresis margin nor the exhausted slow cadence described above: equal tiers and reset times keep the active account, and a blocked state keeps polling at the normal interval. `cswap priority` lists every account's tier and `--unset` clears one.
+
+## Standby accounts
+
+`cswap standby <num|email>` makes an account a reserve, for example a teammate's account you may borrow only when your own are spent. It works under every strategy:
+
+- **Landing.** Auto-switch lands on a standby account only when no regular account qualifies: every regular one is at or over its switch lines, at its limit, unreadable, quarantined or disabled. Every strategy ranks its candidates as usual and puts the standby accounts after the regular ones, so `weekly-first` takes the regular account whose weekly window resets soonest even when a standby one resets sooner.
+- **Escapes.** An at-limit or failover escape takes a regular account below its lines first, then a standby account below its lines, then whatever is left over its lines. When every account is over its lines, the [all-over-the-lines ranking](#cooldown-and-hysteresis) applies with the regular accounts first; when every account is exhausted nothing changes.
+- **Handing back.** While a standby account is active and below its lines, auto-switch moves to a regular account as soon as one has the hysteresis margin of room under every one of its lines, after the cooldown. Among those it picks by the strategy's own order (`best`: most room; `weekly-first` and `consume-first`: soonest weekly reset). The move is reported with the trigger `handback`. Until a regular account qualifies it stays put (`on-standby`).
+- **Opportunistic moves** (`consume-first` below the line, `handback`) never land on a standby account.
+- **`priority-consume-first`** treats the standby accounts as a tier below every other, whatever their own `cswap priority`; its usual move back to a higher tier does the handing back.
+
+`cswap standby <num|email> --unset` makes it a regular account again, and `cswap standby` alone lists the standby accounts. They show a `(standby)` marker in `cswap list`, `"standby": true` in `cswap list --json`, and a `standby` badge in the [TUI](../README.md#interactive-dashboard-tui). Manual `cswap switch` treats them like any other account.
+
+## A switch you make holds
+
+When you switch accounts yourself (`cswap switch`, the TUI, the menu bar, or a fresh login), auto-switch keeps you on that account until it reaches its switch line or its limit. Until then no opportunistic move leaves it: not `consume-first`'s move to a sooner reset, not `priority-consume-first`'s move back to a higher tier, and not the handback off a standby account. Once the account reaches its line the hold ends for good, and auto-switch carries on as usual, also after that account's window has reset. Moves it has to make (the account at or over its line, at its limit, or its usage unreadable) are never held. `cswap auto` reports a held tick as `manual-hold`.
+
+Auto-switch recognises a manual switch by comparing the active account with the one it last switched to itself, so it needs to have made one switch of its own first. `best` and `weekly-first` make no opportunistic moves between regular accounts, so for them only a standby account is affected.
 
 ## Holding an account out of rotation
 
